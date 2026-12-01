@@ -1,0 +1,96 @@
+name: Build APK
+
+# طريقة الاستعمال: ضع هذا الملف في  .github/workflows/build.yml
+# ثم Actions > Build APK > Run workflow  (أو أي push على main)
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FLAMBO_VERSION_NAME: "1.0.0-${{ github.run_number }}"
+      FLAMBO_VERSION_CODE: ${{ github.run_number }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      # compileSdk 37 + NDK/CMake (المشروع فيه كود native للتفريغ الصوتي)
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0" \
+            "ndk;26.1.10909125" "cmake;3.22.1"
+          "$SDKMANAGER" --channel=3 "platforms;android-37" "build-tools;37.0.0" \
+            || echo "android-37 غير متوفر في canary، نكمل بالموجود"
+          ls "$ANDROID_SDK_ROOT/platforms"
+
+      # التوقيع: إذا حطيت secrets (KEYSTORE_BASE64 ...) يستعملها،
+      # وإلا يولّد مفتاح مؤقت (التحديث فوق نسخة قديمة يتطلب نفس المفتاح)
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -keystore app/release.keystore \
+              -storepass flambo123 -alias flambo -keypass flambo123 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Al Hadyaoui, O=Flambo, C=TN"
+            echo "KEYSTORE_PASSWORD=flambo123" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=flambo" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=flambo123" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --stacktrace --no-daemon --max-workers=2
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          for f in app/build/outputs/apk/release/*.apk; do
+            case "$f" in
+              *arm64-v8a*)   n=arm64 ;;
+              *armeabi-v7a*) n=armv7 ;;
+              *)             n=universal ;;
+            esac
+            cp "$f" "dist/Flambo-${n}.apk"
+          done
+          ls -lh dist
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flambo-APK
+          path: dist/*.apk
+          retention-days: 30
+          if-no-files-found: error

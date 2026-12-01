@@ -93,7 +93,15 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleRelease --stacktrace --no-daemon --max-workers=2
+          set -o pipefail
+          ./gradlew :app:assembleRelease --console=plain --no-daemon --max-workers=2 2>&1 | tee build.log
+
+      # إذا فشل الـ build: يطبع ملخص قصير للخطأ الحقيقي (بدل الـ stack trace الطويل)
+      - name: Show error summary
+        if: failure()
+        run: |
+          echo "=============== ERROR SUMMARY ==============="
+          grep -nE "FAILURE:|What went wrong|^e: |error:|Could not|not found|Execution failed|SDK location" -A6 "$PROJECT_DIR/build.log" | head -80 || true
 
       - name: Collect APKs
         run: |
